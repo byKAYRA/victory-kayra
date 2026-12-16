@@ -165,6 +165,9 @@ impl Pending {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            if made.is_some() {
+                crate::drivercache::uncached_pipeline_created();
+            }
             made
         });
         let (lock, done) = &DONE;
@@ -333,6 +336,9 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if waited > Duration::from_millis(50) && p.made.get().is_none() {
+        crate::drivercache::long_wait();
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,

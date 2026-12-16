@@ -972,14 +972,25 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    if let Some(h) = host {
+        static WARM: std::sync::Once = std::sync::Once::new();
+        WARM.call_once(|| {
+            crate::drivercache::start();
+            if h.is_nvidia() && !on_wine() {
+                crate::drivercache::warm_at_startup();
+            }
+        });
+    }
+    host
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -1135,6 +1146,34 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+
+    /// Whether the host adapter is an NVIDIA GPU (`VendorId == 0x10DE`).
+    pub(crate) fn is_nvidia(&self) -> bool {
+        self.adapter.as_ref().is_some_and(|a| {
+            // SAFETY: plain DXGI adapter descriptor query.
+            unsafe { a.cast::<IDXGIAdapter1>().and_then(|a1| a1.GetDesc1()) }
+                .is_ok_and(|d| d.VendorId == 0x10DE)
+        })
+    }
+}
+
+/// Whether the process is running under Wine / Proton (`ntdll!wine_get_version`).
+pub(crate) fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        // SAFETY: ntdll is always loaded in-process; GetProcAddress is read-only.
+        unsafe {
+            let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+                c"ntdll.dll".as_ptr().cast(),
+            );
+            !ntdll.is_null()
+                && windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    ntdll,
+                    c"wine_get_version".as_ptr().cast(),
+                )
+                .is_some()
+        }
+    })
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
